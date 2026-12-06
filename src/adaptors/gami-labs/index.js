@@ -82,9 +82,12 @@ function collectRewardAddrs(node, out) {
 }
 
 // Stellar (Soroban) Upshift vaults curated by Gami Labs. The August Digital API serves
-// both TVL (USD) and the reported target APY for these vaults.
+// both TVL (USD) and the realised share-price APY (historical_apy) for these vaults.
 const AUGUST_API =
   'https://api.augustdigital.io/api/v1/tokenized_vault?status=active&load_subaccounts=false&load_snapshots=false';
+// The vaults' USDC/XLM incentives are paid through Merkl on Stellar (Merkl chain id 4).
+const MERKL_STELLAR_API =
+  'https://api.merkl.xyz/v4/opportunities?chainId=4&status=LIVE&items=100';
 const STELLAR_VAULT_ADDRESSES = [
   'CCL3WITWFFXIHV2I52ECV5DPIEOFSTU3PBPR53ILPLF2IP5KHECXRUTY', // Gami earnUSDC
   'CC6TRAPQD3NK7THUKWPV5SL2JHKQGNXZVB6S6MVYFSLRWAKEFUWZKZ7J', // Gami earnXLM
@@ -403,7 +406,7 @@ async function processSpectra(sdkChain, vaults) {
   }).filter(Boolean);
 }
 
-// Stellar vaults: pull TVL (USD) and the reported target APY from the August Digital API,
+// Stellar vaults: pull TVL (USD) and the realised APY from the August Digital API,
 // matched by Soroban contract address. Reported under the gami-labs project.
 async function processStellar() {
   let vaults;
@@ -417,6 +420,16 @@ async function processStellar() {
   const byAddr = {};
   for (const v of vaults) byAddr[(v.address || '').toUpperCase()] = v;
 
+  // Merkl rewards are optional: publish the vaults without them if Merkl is down.
+  const merklByAddr = {};
+  try {
+    for (const o of await fetchJson(MERKL_STELLAR_API)) {
+      merklByAddr[(o.identifier || '').toUpperCase()] = o;
+    }
+  } catch (e) {
+    // ignore — apyReward is optional
+  }
+
   const server = new stellarSdk.rpc.Server(SOROBAN_RPC_URL);
 
   const pools = await Promise.all(STELLAR_VAULT_ADDRESSES.map(async addr => {
@@ -427,7 +440,20 @@ async function processStellar() {
     if (tvlUsd == null || !isFinite(tvlUsd)) return null;
 
     const meta = v.stellar_vault_metadata || {};
-    const reportedApy = v.reported_apy?.apy; // decimal fraction, e.g. 0.07 = 7%
+    // reported_apy is a manually set target APY that already includes the Merkl
+    // top-up. historical_apy is the realised share-price growth over the vault's
+    // default horizon (decimal fraction, 0.034 = 3.4%).
+    const horizon = v.default_apy_horizon || 30;
+    const realisedApy = v.historical_apy?.[horizon];
+    const merkl = merklByAddr[addr.toUpperCase()];
+    const apyReward = Number(merkl?.apr) || 0;
+    const rewardTokens = [
+      ...new Set(
+        (merkl?.rewardsRecord?.breakdowns || [])
+          .map((b) => b.token?.address)
+          .filter(Boolean)
+      ),
+    ];
 
     // pricePerShare is read on-chain (Soroban has no historical reads, so this is
     // best-effort: publish without it if the RPC is unavailable).
@@ -444,7 +470,8 @@ async function processStellar() {
       project: 'gami-labs',
       symbol: v.receipt_token_symbol || meta.deposit_token_symbol,
       tvlUsd,
-      apyBase: (reportedApy != null ? reportedApy : 0) * 100,
+      apyBase: (realisedApy != null ? realisedApy : 0) * 100,
+      ...(apyReward > 0 && rewardTokens.length > 0 && { apyReward, rewardTokens }),
       pricePerShare,
       underlyingTokens: meta.deposit_token_address ? [meta.deposit_token_address] : undefined,
       poolMeta: v.vault_name,
